@@ -356,4 +356,161 @@ TEST(lru_erase_absent_and_clear_reuse) {
              (std::vector<std::string>{"c"}));
 }
 
+TEST(bst_insert_find_duplicate_and_order) {
+    MemoryIndex tree;
+    for (std::uint64_t id : {50, 30, 70, 20, 40, 60, 80}) {
+        REQUIRE(tree.insert(MemoryRecord{id, "m" + std::to_string(id)}));
+    }
+
+    CHECK(!tree.insert(MemoryRecord{40, "duplicate"}));
+    REQUIRE(tree.find(40) != nullptr);
+    CHECK_EQ(tree.find(40)->text, std::string("m40"));
+    CHECK(tree.find(99) == nullptr);
+    CHECK_EQ(tree.height(), std::size_t{3});
+
+    std::vector<std::uint64_t> ids;
+    tree.for_each_in_order([&](const MemoryRecord& record) {
+        ids.push_back(record.id);
+    });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{20, 30, 40, 50, 60, 70, 80}));
+}
+
+TEST(bst_remove_leaf_and_one_child) {
+    MemoryIndex tree;
+    for (std::uint64_t id : {50, 30, 70, 20, 40, 60, 80}) {
+        REQUIRE(tree.insert(MemoryRecord{id, "m" + std::to_string(id)}));
+    }
+
+    REQUIRE(tree.remove(20));
+    CHECK(tree.find(20) == nullptr);
+    CHECK(!tree.remove(20));
+    CHECK_EQ(tree.size(), std::size_t{6});
+
+    REQUIRE(tree.remove(30));
+    CHECK(tree.find(30) == nullptr);
+    REQUIRE(tree.find(40) != nullptr);
+    CHECK_EQ(tree.size(), std::size_t{5});
+
+    std::vector<std::uint64_t> ids;
+    tree.for_each_in_order([&](const MemoryRecord& record) {
+        ids.push_back(record.id);
+    });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{40, 50, 60, 70, 80}));
+}
+
+TEST(bst_remove_root_with_successor_child) {
+    MemoryIndex tree;
+    for (std::uint64_t id : {50, 30, 70, 60, 65}) {
+        REQUIRE(tree.insert(MemoryRecord{id, "m" + std::to_string(id)}));
+    }
+
+    REQUIRE(tree.remove(50));
+    CHECK(tree.find(50) == nullptr);
+    REQUIRE(tree.find(60) != nullptr);
+    REQUIRE(tree.find(65) != nullptr);
+    CHECK_EQ(tree.size(), std::size_t{4});
+
+    std::vector<std::uint64_t> ids;
+    tree.for_each_in_order([&](const MemoryRecord& record) {
+        ids.push_back(record.id);
+    });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{30, 60, 65, 70}));
+}
+
+TEST(bst_sequential_and_shuffled_heights) {
+    MemoryIndex sequential;
+    for (std::uint64_t id = 1; id <= 1000; ++id) {
+        REQUIRE(sequential.insert(MemoryRecord{id, std::to_string(id)}));
+    }
+
+    std::vector<std::uint64_t> ids;
+    for (std::uint64_t id = 1; id <= 1000; ++id) {
+        ids.push_back(id);
+    }
+    std::mt19937 rng(309);
+    std::shuffle(ids.begin(), ids.end(), rng);
+
+    MemoryIndex shuffled;
+    for (std::uint64_t id : ids) {
+        REQUIRE(shuffled.insert(MemoryRecord{id, std::to_string(id)}));
+    }
+
+    CHECK_EQ(sequential.height(), std::size_t{1000});
+    CHECK(shuffled.height() < sequential.height());
+    std::cout << "BST height, sequential ids 1..1000: "
+              << sequential.height() << '\n';
+    std::cout << "BST height, shuffled ids 1..1000: "
+              << shuffled.height() << '\n';
+}
+
+TEST(bst_handles_five_thousand_sequential_ids) {
+    MemoryIndex tree;
+    for (std::uint64_t id = 1; id <= 5000; ++id) {
+        REQUIRE(tree.insert(MemoryRecord{id, std::to_string(id)}));
+    }
+
+    CHECK_EQ(tree.size(), std::size_t{5000});
+    CHECK_EQ(tree.height(), std::size_t{5000});
+    REQUIRE(tree.find(5000) != nullptr);
+    CHECK_EQ(tree.find(5000)->text, std::string("5000"));
+}
+
+TEST(bst_clear_and_reuse) {
+    MemoryIndex tree;
+    REQUIRE(tree.insert(MemoryRecord{2, "two"}));
+    REQUIRE(tree.insert(MemoryRecord{1, "one"}));
+    REQUIRE(tree.insert(MemoryRecord{3, "three"}));
+
+    tree.clear();
+    CHECK_EQ(tree.size(), std::size_t{0});
+    CHECK_EQ(tree.height(), std::size_t{0});
+    CHECK(tree.find(2) == nullptr);
+    REQUIRE(tree.insert(MemoryRecord{4, "four"}));
+    CHECK_EQ(tree.size(), std::size_t{1});
+}
+
+TEST(ctx_keeps_protected_and_drops_in_priority_order) {
+    std::vector<ContextItem> items{
+        {Role::System, 10, false},
+        {Role::User, 12, true},
+        {Role::Assistant, 11, false},
+        {Role::Tool, 8, false},
+        {Role::User, 9, false},
+        {Role::Assistant, 7, false}};
+
+    ContextPlan plan = select_context(items, 29, 1);
+    CHECK_EQ(plan.keep, (std::vector<std::size_t>{0, 1, 5}));
+    CHECK_EQ(plan.total_tokens, std::size_t{29});
+    CHECK(!plan.over_budget);
+}
+
+TEST(ctx_over_budget_keeps_protected_items) {
+    std::vector<ContextItem> items{
+        {Role::System, 12, false},
+        {Role::Assistant, 9, true},
+        {Role::Tool, 100, false},
+        {Role::User, 5, false}};
+
+    ContextPlan plan = select_context(items, 10, 1);
+    CHECK_EQ(plan.keep, (std::vector<std::size_t>{0, 1, 3}));
+    CHECK_EQ(plan.total_tokens, std::size_t{26});
+    CHECK(plan.over_budget);
+}
+
+TEST(ctx_all_fit_and_keep_recent_larger_than_size) {
+    std::vector<ContextItem> items{
+        {Role::User, 3, false},
+        {Role::Assistant, 4, false}};
+
+    ContextPlan fits = select_context(items, 7, 0);
+    CHECK_EQ(fits.keep, (std::vector<std::size_t>{0, 1}));
+    CHECK_EQ(fits.total_tokens, std::size_t{7});
+    CHECK(!fits.over_budget);
+
+    ContextPlan all_recent = select_context(items, 6, 5);
+    CHECK_EQ(all_recent.keep, (std::vector<std::size_t>{0, 1}));
+    CHECK_EQ(all_recent.total_tokens, std::size_t{7});
+    CHECK(all_recent.over_budget);
+}
+
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
