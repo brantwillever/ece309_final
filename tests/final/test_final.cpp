@@ -340,6 +340,182 @@ TEST(index_ranking_and_ties) {
     CHECK_EQ(*ix.postings("numbers"), (std::vector<std::size_t>{0, 1}));
 }
 
+TEST(graph_add_nodes_edges_and_order_chain) {
+    DepGraph graph;
+    REQUIRE(graph.add_node("a"));
+    REQUIRE(graph.add_node("b"));
+    REQUIRE(graph.add_node("c"));
+    CHECK(!graph.add_node("a"));
+    CHECK(!graph.add_edge("missing", "a"));
+    REQUIRE(graph.add_edge("a", "b"));
+    CHECK(!graph.add_edge("a", "b"));
+    REQUIRE(graph.add_edge("b", "c"));
+    CHECK_EQ(graph.node_count(), std::size_t{3});
+    CHECK(graph.has_node("b"));
+    CHECK(!graph.has_node("missing"));
+    CHECK_EQ(graph.requirements("a"), (std::vector<std::string>{"b"}));
+    CHECK(graph.requirements("unknown").empty());
+
+    std::vector<std::string> order{"old"};
+    std::string error = "unchanged";
+    REQUIRE(graph.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b", "a"}));
+    CHECK_EQ(error, std::string("unchanged"));
+}
+
+TEST(graph_self_cycle_three_cycle_and_missing_errors) {
+    DepGraph self_loop;
+    REQUIRE(self_loop.add_node("a"));
+    REQUIRE(self_loop.add_edge("a", "a"));
+    std::vector<std::string> order;
+    std::string error;
+    CHECK(!self_loop.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> a"));
+
+    DepGraph cycle;
+    for (const char* name : {"a", "b", "c"}) REQUIRE(cycle.add_node(name));
+    REQUIRE(cycle.add_edge("a", "b"));
+    REQUIRE(cycle.add_edge("b", "c"));
+    REQUIRE(cycle.add_edge("c", "a"));
+    CHECK(!cycle.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> b -> c -> a"));
+
+    DepGraph missing;
+    REQUIRE(missing.add_node("a"));
+    REQUIRE(missing.add_node("b"));
+    REQUIRE(missing.add_edge("a", "b"));
+    REQUIRE(missing.add_edge("b", "gone"));
+    CHECK(!missing.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("missing: gone (required by b)"));
+    CHECK(!missing.order_from("unknown", &order, &error));
+    CHECK_EQ(error, std::string("unknown: unknown"));
+}
+
+TEST(graph_dependents_breadth_first_and_cycles) {
+    DepGraph graph;
+    for (const char* name : {"core", "zeta", "beta", "alpha", "delta", "charlie", "aardvark"}) {
+        REQUIRE(graph.add_node(name));
+    }
+    REQUIRE(graph.add_edge("alpha", "core"));
+    REQUIRE(graph.add_edge("beta", "core"));
+    REQUIRE(graph.add_edge("zeta", "core"));
+    REQUIRE(graph.add_edge("delta", "alpha"));
+    REQUIRE(graph.add_edge("charlie", "beta"));
+    REQUIRE(graph.add_edge("aardvark", "delta"));
+    REQUIRE(graph.add_edge("core", "alpha"));
+    CHECK_EQ(graph.dependents("core"),
+             (std::vector<std::string>{"alpha", "beta", "zeta", "charlie", "delta", "aardvark"}));
+
+    DepGraph missing;
+    REQUIRE(missing.add_node("requires-missing"));
+    REQUIRE(missing.add_edge("requires-missing", "not-a-node"));
+    CHECK_EQ(missing.dependents("not-a-node"),
+             (std::vector<std::string>{"requires-missing"}));
+}
+
+TEST(graph_handles_five_thousand_node_chain) {
+    DepGraph graph;
+    const std::size_t count = 5000;
+    for (std::size_t i = 0; i < count; ++i) {
+        REQUIRE(graph.add_node(std::to_string(i)));
+    }
+    for (std::size_t i = 1; i < count; ++i) {
+        REQUIRE(graph.add_edge(std::to_string(i), std::to_string(i - 1)));
+    }
+
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(graph.order_from(std::to_string(count - 1), &order, &error));
+    CHECK_EQ(order.size(), count);
+    CHECK_EQ(order.front(), std::string("0"));
+    CHECK_EQ(order.back(), std::to_string(count - 1));
+}
+
+TEST(index_postings_once_and_empty_cases) {
+    SkillIndex index;
+    index.add(2, "CSV csv, Table!");
+    index.add(7, "csv report");
+    CHECK_EQ(index.word_count(), std::size_t{3});
+    REQUIRE(index.postings("csv") != nullptr);
+    CHECK_EQ(*index.postings("csv"), (std::vector<std::size_t>{2, 7}));
+    REQUIRE(index.postings("table") != nullptr);
+    CHECK_EQ(*index.postings("table"), (std::vector<std::size_t>{2}));
+    CHECK(index.postings("missing") == nullptr);
+    CHECK_EQ(index.search("", 5), (std::vector<std::size_t>{}));
+    CHECK_EQ(index.search("missing", 5), (std::vector<std::size_t>{}));
+    CHECK_EQ(index.search("csv", 0), (std::vector<std::size_t>{}));
+}
+
+TEST(index_matches_linear_search_on_generated_documents) {
+    const std::vector<std::string> words{
+        "format", "numbers", "csv", "table", "report", "sales",
+        "quarter", "summary", "chart", "region", "total", "average"
+    };
+    std::mt19937 rng(309);
+    std::uniform_int_distribution<std::size_t> pick(0, words.size() - 1);
+    std::vector<std::string> docs;
+    SkillIndex index;
+    docs.reserve(3000);
+    for (std::size_t id = 0; id < 3000; ++id) {
+        std::string text;
+        for (int i = 0; i < 12; ++i) {
+            if (!text.empty()) text += ' ';
+            text += words[pick(rng)];
+        }
+        docs.push_back(text);
+        index.add(id, docs.back());
+    }
+
+    for (const char* query : {"csv table csv", "average report region", "missing", ""}) {
+        CHECK_EQ(index.search(query, 25), linear_search(docs, query, 25));
+    }
+}
+
+TEST(index_search_timing_measurements) {
+    const std::size_t repetitions = 20;
+    const std::string query = "common term3 group2";
+    for (std::size_t count : {100u, 1000u, 5000u}) {
+        std::vector<std::string> docs;
+        SkillIndex index;
+        docs.reserve(count);
+        for (std::size_t id = 0; id < count; ++id) {
+            std::string text = "common words term" + std::to_string(id % 37) +
+                               " group" + std::to_string(id % 13) +
+                               " filler" + std::to_string(id % 7);
+            docs.push_back(text);
+            index.add(id, text);
+        }
+
+        CHECK_EQ(index.search(query, 20), linear_search(docs, query, 20));
+        std::size_t indexed_total = 0;
+        auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < repetitions; ++i) {
+            const std::vector<std::size_t> result = index.search(query, 20);
+            indexed_total += result.size();
+            if (!result.empty()) indexed_total += result.front();
+        }
+        const double indexed_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count() / repetitions;
+
+        std::size_t linear_total = 0;
+        start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < repetitions; ++i) {
+            const std::vector<std::size_t> result = linear_search(docs, query, 20);
+            linear_total += result.size();
+            if (!result.empty()) linear_total += result.front();
+        }
+        const double linear_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count() / repetitions;
+
+        CHECK_EQ(indexed_total, linear_total);
+        std::cout << "SkillIndex vs linear_search, " << count
+                  << " docs (average ms/query): " << indexed_ms
+                  << " vs " << linear_ms << '\n';
+    }
+}
+
 // =========================================================================
 // Your tests (at least 12 more). Spec §8 lists what they must cover.
 // =========================================================================
